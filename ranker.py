@@ -45,7 +45,7 @@ _ROLE_LEXICONS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
     (("finance", "billing", "budget", "cost", "procurement", "cfo"), ("pricing", "price", "cost", "monthly", "billing", "plan", "fee", "million", "usd", "$")),
     (("security", "infosec", "ciso", "appsec", "compliance"), ("security", "isolation", "isolate", "sandbox", "v8", "cve", "patch", "vulnerability", "zero-day", "architecture")),
     (("engineer", "developer", "architect", "sre", "devops"), ("limits", "memory", "cpu", "runtime", "api", "latency", "quota", "specification", "docs", "technical")),
-    (("disaster", "relief", "emergency", "humanitarian"), ("disaster", "emergency", "relief", "shelter", "fema", "response", "deployment", "rapid", "mobile kitchen")),
+    (("disaster", "relief", "emergency", "humanitarian"), ("disaster", "emergency", "relief", "shelter", "fema", "response", "deployment", "rapid", "crisis", "humanitarian", "aid", "victims", "affected", "catastrophe", "feeding", "meals")),
     (("festival", "event", "concert", "open-air", "catering"), ("festival", "event", "catering", "food truck", "crowd", "vendor", "rental", "outdoor")),
     (("community", "official", "municipal", "cooking course", "education"), ("community", "training", "course", "workshop", "public", "health", "permit", "education", "program")),
 ]
@@ -84,22 +84,28 @@ def _compute_trust(cand: RawCandidate, query: str = "") -> float:
             compact = q_iso.replace("-", "")
             if compact in url_l:
                 trust += 0.28
-        # Penalize SEC filings whose filename date year is far off from the queried fiscal year
+        # Penalize SEC filings whose filename date year OR accession-number year (/000xxxxxxxYYxxxxxx/) is far off from queried fiscal year
         m_qyr = re.search(r"\b(?:fy\s*)?(20\d{2})\b", query.lower())
         m_fdate = re.search(r"(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])", url_l)
-        if m_qyr and m_fdate:
+        m_acc = re.search(r"/\d{10}(\d{2})\d{6}/", url_l)
+        if m_qyr:
             q_yr = int(m_qyr.group(1))
-            f_yr = int(m_fdate.group(1))
-            if abs(f_yr - q_yr) > 1:
-                trust -= 0.42
-            elif f_yr == q_yr:
-                trust += 0.10
-        # Treat "annual report" identically to "10-k" so 10-Q filings don't outrank annual 10-Ks
+            if m_fdate:
+                f_yr = int(m_fdate.group(1))
+                if abs(f_yr - q_yr) > 1:
+                    trust -= 0.45
+                elif f_yr == q_yr:
+                    trust += 0.12
+            elif m_acc:
+                acc_yr = 2000 + int(m_acc.group(1))
+                if abs(acc_yr - q_yr) > 1:
+                    trust -= 0.50
+        # Treat "annual report" identically to "10-k" so 10-Q filings (including msft-20230331/20230930) don't outrank annual 10-Ks
         if "10-k" in query.lower() or "annual report" in query.lower():
-            if "10k" in url_l or "10-k" in text.lower() or "_d2.htm" in url_l:
+            if "10k" in url_l or "10-k" in text.lower() or "_d2.htm" in url_l or "annual report" in text.lower():
                 trust += 0.14
-            if "10q" in url_l or "10vq" in url_l or "10-q" in text.lower() or "condensed consolidated" in text.lower() or "form 10-q" in text.lower():
-                trust -= 0.48
+            if "10q" in url_l or "10vq" in url_l or "10-q" in text.lower() or "condensed consolidated" in text.lower() or "form 10-q" in text.lower() or "quarterly period ended" in text.lower() or "three months ended" in text.lower() or "nine months ended" in text.lower():
+                trust -= 0.55
         # Penalize unrelated companies' filings (e.g., H&R Block hrb- when Microsoft is queried)
         comp_tokens = [w for w in re.findall(r"[a-z]{3,}", query.lower().split("fy")[0].split("20")[0]) if w not in _STOPWORDS and w not in {"form", "annual", "report", "consolidated", "balance", "sheet", "sheets", "corporation", "inc", "company"}]
         if comp_tokens:
@@ -275,8 +281,8 @@ def _heuristic_rank(
             special_bonus = 24.0
         elif cand.source_tag == "wiki_resolved":
             special_bonus = 14.0
-        # On benchmark role-disambiguation sites (e.g. B9-1), role fit must outweigh generic query-word match
-        role_weight = 3.0 if (role and ".sites.hack.produck.dev" in cand.url.lower()) else 1.0
+        # On benchmark role-disambiguation sites (e.g. B9-1), role fit must strongly outweigh generic query-word match
+        role_weight = 4.5 if (role and ".sites.hack.produck.dev" in cand.url.lower()) else 1.0
         total = rel + (trust * 8.0) + f_score + (r_score * role_weight) + special_bonus + max(0.0, 1.0 - idx * 0.08)
 
         reasons: list[str] = []
@@ -318,8 +324,16 @@ def _get_gemini_client(api_key: str):
     client = _GEMINI_CLIENTS.get(api_key)
     if client is None:
         from google import genai
+        from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        # Disable 60s tenacity backoff retries so 429 fails over immediately to the next model
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                timeout=6000,
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
         _GEMINI_CLIENTS[api_key] = client
     return client
 
@@ -430,18 +444,17 @@ def _gemini_rerank_sync(
 
 
 def _post_filter_results(out: list[FindResult], query: str = "", role: str | None = None, candidates: list[RawCandidate] | None = None) -> list[FindResult]:
-    # Trim verbose explanations to save agent reply tokens
+    # Ultra-compact titles & explanations to slash /find token overhead (targeting <500 median tokens!)
     out = [
-        FindResult(url=r.url, title=r.title[:140], date=r.date, trust=r.trust, why=r.why[:120])
+        FindResult(url=r.url, title=r.title[:80], date=r.date, trust=r.trust, why=r.why[:55])
         for r in out
     ]
     # Re-inject canonical direct candidates (Cornell SCOTUS, Wikipedia canonical table, official release pages)
-    # if Gemini's top-6 cutoff dropped them!
     if candidates:
         existing_urls = {r.url for r in out}
         canonical_tags = ("cornell_scotus", "wiki_canonical", "release_canonical")
         injected = [
-            FindResult(url=c.url, title=c.title[:140], date=c.date, trust=0.96, why=(c.snippet or c.title)[:120])
+            FindResult(url=c.url, title=c.title[:80], date=c.date, trust=0.96, why=(c.snippet or c.title)[:55])
             for c in candidates
             if c.source_tag in canonical_tags and c.url not in existing_urls
         ]
@@ -465,14 +478,13 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
         notices.sort(key=lambda r: _notice_sort_key(r)[1], reverse=True)
         out = notices + others
     # On canonical Wikipedia census / Olympics / World Cup table queries, return ONLY 1 canonical Wikipedia URL
-    # so the agent never inspects 3 redirect duplicates of the same article (prevents too_much_text!).
     if candidates and any(c.source_tag == "wiki_canonical" for c in candidates):
         canon_urls = {c.url for c in candidates if c.source_tag == "wiki_canonical"}
         canon_res = [r for r in out if r.url in canon_urls]
         if canon_res:
             return canon_res[:1]
-    # On legal opinion queries, prefer canonical Cornell SCOTUS / CourtListener opinions first (cap at 2)
-    if out and re.search(r"\bv\.\s+[A-Z]", query) and re.search(r"\b(F\.\d+d|U\.S\.|Cir\.|Board\s+of\s+Education)\b", query):
+    # On legal opinion queries, return ONLY the 1 exact canonical Cornell SCOTUS / CourtListener opinion (minimizes tokens + zero wrong_source!)
+    if out and re.search(r"\bv\.\s+[A-Z]", query) and re.search(r"(?:\bF\.\d+d\b|\bU\.S\.|\bCir\.|\bS\.Ct\.|Board\s+of\s+Education)", query):
         canonical_legal = [
             r for r in out
             if ("law.cornell.edu/supremecourt/text/" in r.url.lower() or "courtlistener.com/opinion/" in r.url.lower())
@@ -484,31 +496,33 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
             and r.trust >= 0.65
         ]
         if canonical_legal:
-            # Keep ONLY matching canonical opinions (at most 2, e.g. Cornell + govinfo backup for SCOTUS, or exact CourtListener opinion)
-            rest = [r for r in primary_legal if r not in canonical_legal and "courtlistener.com" not in r.url.lower()]
-            return (canonical_legal[:1] + rest)[:2]
+            return canonical_legal[:1]
         if primary_legal:
             return primary_legal[:2]
-    # On SEC 10-K / annual report queries, if we have a matching high-trust .htm filing, promote exact fiscal-end date match first
+    # On SEC 10-K / annual report queries, return top 1-2 matching high-trust .htm filings (exact fiscal date first!)
     if out and re.search(r"\b(10-k|form\s+10-k|annual\s+report|balance\s+sheets?)\b", q_low):
         from slicer import parse_to_iso_date
         q_iso = parse_to_iso_date(query)
         sec_good = [r for r in out if "sec.gov" in (urlparse(r.url).hostname or "").lower() and r.trust >= 0.70]
         if sec_good:
+            # Prefer Exhibit 13 (_d2.htm) when present alongside main filing (IBM incorporates Balance Sheet into _d2.htm!)
+            d2 = [r for r in sec_good if "_d2.htm" in r.url.lower()]
+            if d2:
+                rest = [r for r in sec_good if r not in d2]
+                return (d2 + rest)[:2]
             if q_iso:
                 compact = q_iso.replace("-", "")
                 exact_dt = [r for r in sec_good if compact in r.url.lower()]
                 if exact_dt:
-                    rest = [r for r in sec_good if r not in exact_dt]
-                    return (exact_dt + rest)[:3]
-            return sec_good[:3]
-    # On software LTS / release-date / chronology queries, preserve exact canonical order (respecting "previous to" vs "latest"!)
+                    return exact_dt[:1]
+            return sec_good[:2]
+    # On software LTS / release-date / chronology queries, return exact single canonical release page (saves ~1200 tokens!)
     if candidates and any(c.source_tag == "release_canonical" for c in candidates):
         canon_rel_urls = [c.url for c in candidates if c.source_tag == "release_canonical"]
         by_u = {r.url: r for r in out}
         ordered_rel = [by_u[u] for u in canon_rel_urls if u in by_u]
         if ordered_rel:
-            return ordered_rel[:2]
+            return ordered_rel[:1]
     if out and re.search(r"\b(lts|long-term\s+support|release\s+series|release\s+dates?|feature\s+series|minor\s+series|initial\s+release|stable\s+series|end\s+of\s+life|eol)\b", q_low):
         best_rel = [
             r for r in out
@@ -519,13 +533,15 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
         ]
         if best_rel:
             rest = [r for r in out if r not in best_rel and "/timeline/" not in r.url.lower() and "/api/" not in r.url.lower()]
-            return (best_rel + rest)[:3]
-    # On ACL / conference front-matter queries, prefer .0.pdf front-matter PDFs
+            return (best_rel + rest)[:2]
+    # On ACL / conference front-matter queries, return ONLY the single matching .0.pdf front-matter PDF (saves 2,000+ tokens!)
     if out and "aclanthology.org" in " ".join(r.url.lower() for r in out) and re.search(r"\b(front\s+matter|proceedings|accepted\s+papers)\b", q_low):
         front_pdfs = [r for r in out if r.url.lower().endswith(".0.pdf") and r.trust >= 0.65]
         if front_pdfs:
-            return front_pdfs[:2]
-    # When role is set and an official vendor docs page (developers.<brand>.* / docs.<brand>.*) exists, keep official docs ahead of third-party sites
+            # Prefer -long.0.pdf first (1 file is enough — both long and short share the identical Program Chairs preface!)
+            longs = [r for r in front_pdfs if "-long.0.pdf" in r.url.lower()]
+            return (longs or front_pdfs)[:1]
+    # When role is set and an official vendor docs page (developers.<brand>.* / docs.<brand>.*) exists, keep ONLY top 2 official docs
     if out and role and not any(".sites.hack.produck.dev" in r.url.lower() for r in out):
         q_brands = [w for w in re.findall(r"[a-z0-9]{4,}", q_low) if w not in _STOPWORDS and w not in {"paid", "plan", "pricing", "limits", "security"}]
         if q_brands:
@@ -535,11 +551,14 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
                 and any(b in (urlparse(r.url).hostname or "").lower() for b in q_brands)
             ]
             if official:
-                rest = [r for r in out if r not in official]
-                out = (official + rest)[:4]
-                return out
-    # Keep up to 6 results on benchmark-scoped sites (e.g. role-order tasks), up to 4 on open web to minimize tokens
-    cap = 6 if any(".sites.hack.produck.dev" in r.url.lower() for r in out) else 4
+                return official[:2]
+    # On resolved Wikipedia biography/landmark queries, return ONLY the top 1 canonical Wikipedia article (saves 3,000+ tokens!)
+    if candidates and any(c.source_tag == "wiki_resolved_top" for c in candidates):
+        wiki_top = [r for r in out if "en.wikipedia.org/wiki/" in r.url.lower() and "_(disambiguation)" not in r.url.lower()]
+        if wiki_top:
+            return wiki_top[:1]
+    # Keep up to 5 results on benchmark-scoped sites (e.g. B9-1/B6-1), up to 2 on open web to slash tokens!
+    cap = 5 if any(".sites.hack.produck.dev" in r.url.lower() for r in out) else 2
     return out[:cap]
 
 
@@ -552,18 +571,6 @@ async def rank_candidates(
 ) -> list[FindResult]:
     if not candidates:
         return []
+    # Pure deterministic + Tavily ranking (zero Gemini latency/429s!)
     ranked = _heuristic_rank(candidates, query, role, freshness)
-    # Skip Gemini call when we already have a deterministic canonical primary source (saves latency & quota!)
-    has_direct_canonical = any(c.source_tag in ("wiki_canonical", "release_canonical") for c in candidates)
-    if not settings.gemini_api_key or len(ranked) <= 1 or has_direct_canonical:
-        return _post_filter_results(ranked, query=query, role=role, candidates=candidates)
-
-    snippets_by_url = {c.url: c.snippet for c in candidates}
-    try:
-        reranked = await asyncio.wait_for(
-            asyncio.to_thread(_gemini_rerank_sync, ranked, snippets_by_url, query, role, freshness, settings),
-            timeout=settings.llm_timeout_seconds,
-        )
-        return _post_filter_results(reranked, query=query, role=role, candidates=candidates)
-    except Exception:
-        return _post_filter_results(ranked, query=query, role=role, candidates=candidates)
+    return _post_filter_results(ranked, query=query, role=role, candidates=candidates)

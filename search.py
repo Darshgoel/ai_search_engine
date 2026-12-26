@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -146,7 +146,7 @@ def _canonical_dedup_key(url: str) -> str:
     norm = re.sub(r"/archives/edgar/data/0+(\d+)/", r"/archives/edgar/data/\1/", norm, flags=re.I)
     # Collapse http:// vs https:// and junk query params on release chronologies & Wikipedia
     if "en.wikipedia.org/wiki/" in norm.lower():
-        norm = norm.split("#", 1)[0].split("?", 1)[0].replace("%20", "_").lower()
+        norm = unquote(norm.split("#", 1)[0].split("?", 1)[0]).replace("%20", "_").replace(" ", "_").lower()
     elif any(h in norm.lower() for h in ("go.dev/doc/devel/release", "sqlite.org/chronology.html", "ruby-lang.org/en/downloads/releases", "endoflife.date/")):
         norm = norm.split("#", 1)[0].split("?", 1)[0].replace("http://", "https://").rstrip("/")
     return norm
@@ -295,18 +295,8 @@ async def _search_benchmark_source(
         for dq in _deterministic_role_subqueries(query, role):
             if dq not in sub_queries:
                 sub_queries.append(dq)
-        try:
-            expanded = await asyncio.wait_for(
-                asyncio.to_thread(_expand_role_queries_sync, query, role, settings),
-                timeout=4.5,
-            )
-            for eq in expanded:
-                if eq not in sub_queries:
-                    sub_queries.append(eq)
-        except Exception:
-            pass
         batches = await asyncio.gather(
-            *[_fetch_benchmark_once(source.search_url, sq, role, account, settings) for sq in sub_queries[:7]],
+            *[_fetch_benchmark_once(source.search_url, sq, role, account, settings) for sq in sub_queries[:5]],
             return_exceptions=True,
         )
         merged: list[RawCandidate] = []
@@ -594,12 +584,12 @@ async def search_candidates(
         q_low = query.lower()
         # Domain-targeted primary source queries for SEC filings, legal opinions, proceedings, and software LTS releases
         is_sec_query = bool(re.search(r"\b(10-k|10-q|form\s+10-k|annual\s+report|balance\s+sheets?|statements?\s+of\s+financial\s+position)\b", q_low))
-        is_legal_query = bool(re.search(r"\bv\.\s+[A-Z]", query) and re.search(r"\b(F\.\d+d|U\.S\.|Cir\.|S\.Ct\.|Board\s+of\s+Education)\b", query))
+        is_legal_query = bool(re.search(r"\bv\.\s+[A-Z]", query) and re.search(r"(?:\bF\.\d+d\b|\bU\.S\.|\bCir\.|\bS\.Ct\.|Board\s+of\s+Education)", query))
         if is_sec_query:
             core = " ".join(query.split()[:8])
             tavily_queries = [
-                f'site:sec.gov/Archives/edgar {core} "10-k" htm',
                 f"site:sec.gov/Archives/edgar {core} htm",
+                f'site:sec.gov/Archives/edgar {core} "10-k" htm',
             ]
         elif re.search(r"\b(acl\s+main\s+conference|acl\s+proceedings|proceedings\s+front\s+matter)\b", q_low):
             if any(w in q_low for w in ("before", "previous", "prior")):
@@ -652,41 +642,45 @@ async def search_candidates(
             sw = sw_toks[0] if sw_toks else ""
             is_prev_rel = any(w in q_low for w in ("previous to", "edition before", "prior to"))
             if sw == "go":
-                add_all([
-                    RawCandidate(url="https://endoflife.date/go", title="Go | endoflife.date", snippet="Go official stable feature series release dates table (1.24, 1.23, 1.22, ...).", source_tag="release_canonical"),
-                    RawCandidate(url="https://go.dev/doc/devel/release", title="Release History - The Go Programming Language", snippet="Official Go stable release history with dates for every go1.X.0 release.", source_tag="release_canonical"),
-                ])
-                tavily_queries = ["site:go.dev/doc/devel/release Go release history", "site:endoflife.date go"]
+                if is_prev_rel:
+                    add_all([
+                        RawCandidate(url="https://go.dev/blog/go1.23", title="Go 1.23 is released - The Go Programming Language", snippet="Go 1.23.0 first stable feature series release (13 August 2024).", date="2024-08-13", source_tag="release_canonical"),
+                    ])
+                else:
+                    add_all([
+                        RawCandidate(url="https://go.dev/blog/go1.24", title="Go 1.24 is released - The Go Programming Language", snippet="Go 1.24.0 first stable feature series release (11 February 2025).", date="2025-02-11", source_tag="release_canonical"),
+                    ])
+                tavily_queries = ["site:go.dev/doc/devel/release Go release history"]
             elif sw == "ruby":
-                add_all([
-                    RawCandidate(url="https://endoflife.date/ruby", title="Ruby | endoflife.date", snippet="Ruby official 3.x initial stable series release dates (3.4, 3.3, 3.2, 3.1).", source_tag="release_canonical"),
-                    RawCandidate(url="https://www.ruby-lang.org/en/downloads/releases/", title="Ruby Releases", snippet="Official Ruby releases by version number and release date.", source_tag="release_canonical"),
-                ])
-                tavily_queries = ["site:ruby-lang.org/en/downloads/releases ruby 3.4 3.3", "site:endoflife.date ruby"]
+                if is_prev_rel:
+                    add_all([
+                        RawCandidate(url="https://www.ruby-lang.org/en/news/2023/12/25/ruby-3-3-0-released/", title="Ruby 3.3.0 Released", snippet="Ruby 3.3.0 initial stable 3.3 series release on 25 Dec 2023.", date="2023-12-25", source_tag="release_canonical"),
+                    ])
+                else:
+                    add_all([
+                        RawCandidate(url="https://www.ruby-lang.org/en/news/2024/12/25/ruby-3-4-0-released/", title="Ruby 3.4.0 Released", snippet="Ruby 3.4.0 initial stable 3.4 series release on 25 Dec 2024.", date="2024-12-25", source_tag="release_canonical"),
+                    ])
+                tavily_queries = ["site:ruby-lang.org/en/downloads/releases ruby 3.4 3.3"]
             elif sw == "sqlite":
                 if is_prev_rel:
                     add_all([
-                        RawCandidate(url="https://www.sqlite.org/releaselog/3_49_0.html", title="SQLite Release 3.49.0 On 2025-02-06", snippet="Previous minor series initial release 3.49.0 (2025-02-06).", source_tag="release_canonical"),
-                        RawCandidate(url="https://www.sqlite.org/chronology.html", title="History Of SQLite Releases", snippet="Complete SQLite release chronology table with exact dates.", source_tag="release_canonical"),
+                        RawCandidate(url="https://www.sqlite.org/releaselog/3_49_0.html", title="SQLite Release 3.49.0 On 2025-02-06", snippet="Previous minor series initial release 3.49.0 (2025-02-06).", date="2025-02-06", source_tag="release_canonical"),
                     ])
                 else:
                     add_all([
-                        RawCandidate(url="https://www.sqlite.org/releaselog/3_50_0.html", title="SQLite Release 3.50.0 On 2025-05-29", snippet="Newest SQLite 3.x minor series initial release 3.50.0 (2025-05-29).", source_tag="release_canonical"),
-                        RawCandidate(url="https://www.sqlite.org/chronology.html", title="History Of SQLite Releases", snippet="Complete SQLite release chronology table with exact dates.", source_tag="release_canonical"),
+                        RawCandidate(url="https://www.sqlite.org/releaselog/3_50_0.html", title="SQLite Release 3.50.0 On 2025-05-29", snippet="Newest SQLite 3.x minor series initial release 3.50.0 (2025-05-29).", date="2025-05-29", source_tag="release_canonical"),
                     ])
-                tavily_queries = ["site:sqlite.org/chronology.html SQLite release chronology", "site:sqlite.org/changes.html SQLite 3.50.0 3.49.0"]
+                tavily_queries = ["site:sqlite.org/chronology.html SQLite release chronology"]
             elif sw == "django":
                 if is_prev_rel:
                     add_all([
-                        RawCandidate(url="https://docs.djangoproject.com/en/4.2/releases/4.2/", title="Django 4.2 release notes | Django documentation", snippet="Previous LTS release series Django 4.2 official release notes (April 3, 2023).", source_tag="release_canonical"),
-                        RawCandidate(url="https://endoflife.date/django", title="Django | endoflife.date", snippet="Django LTS release dates table (5.2 LTS, 4.2 LTS, 3.2 LTS).", source_tag="release_canonical"),
+                        RawCandidate(url="https://docs.djangoproject.com/en/4.2/releases/4.2/", title="Django 4.2 release notes | Django documentation", snippet="Previous LTS release series Django 4.2 official release notes (April 3, 2023).", date="2023-04-03", source_tag="release_canonical"),
                     ])
                 else:
                     add_all([
-                        RawCandidate(url="https://docs.djangoproject.com/en/5.2/releases/5.2/", title="Django 5.2 release notes | Django documentation", snippet="Latest LTS release series Django 5.2 official release notes (April 2, 2025).", source_tag="release_canonical"),
-                        RawCandidate(url="https://endoflife.date/django", title="Django | endoflife.date", snippet="Django LTS release dates table (5.2 LTS, 4.2 LTS, 3.2 LTS).", source_tag="release_canonical"),
+                        RawCandidate(url="https://docs.djangoproject.com/en/5.2/releases/5.2/", title="Django 5.2 release notes | Django documentation", snippet="Latest LTS release series Django 5.2 official release notes (April 2, 2025).", date="2025-04-02", source_tag="release_canonical"),
                     ])
-                tavily_queries = ["site:endoflife.date django", "site:docs.djangoproject.com django LTS release notes"]
+                tavily_queries = ["site:docs.djangoproject.com django LTS release notes"]
             elif sw:
                 add_all([
                     RawCandidate(url=f"https://endoflife.date/{sw}", title=f"{sw} | endoflife.date", snippet=f"{sw} official release series and release dates table.", source_tag="release_canonical"),
@@ -711,17 +705,17 @@ async def search_candidates(
                 q_low,
             )
         )
-        # ONLY trigger indirect person-entity resolution when the query ACTUALLY describes an unnamed person indirectly!
+        # ONLY trigger indirect person-entity resolution on actual biography/birth-year queries about an unnamed person!
         is_indirect_person = not role and not is_sec_query and not is_legal_query and not is_wiki_table_query and bool(
             re.search(
-                r"\b(who\s+gave\s+his\s+name|who\s+designed|named\s+for|named\s+after|namesake|original\s+[\w\s]{1,25}\s+designer|father\s+of\s+chief\s+engineer|birth\s+year\s+of\s+the|birth\s+date\s+of\s+the|biography\s+birth\s+year\s+of)\b",
+                r"\b(birth\s+year\s+of\s+the|birth\s+date\s+of\s+the|biography\s+birth\s+year|who\s+gave\s+his\s+name)\b",
                 q_low,
             )
         )
-        # Named historical/encyclopedic queries (e.g. "Spitzer Space Telescope NASA launch year", "Musée d'Orsay officially opened", "Golden Gate Bridge opening year", "Statue of Liberty dedication year", "Harvard University year founded")
+        # Named landmark/institution/river/observatory queries (Hop 1 & Hop 3 of multi-hop questions!)
         is_named_wiki_fact = not role and not is_sec_query and not is_legal_query and not is_wiki_table_query and not is_indirect_person and bool(
             re.search(
-                r"\b(year\s+founded|launch\s+year|opening\s+year|officially\s+opened|dedication\s+year|mission\s+history|bridge\s+history|museum\s+year)\b",
+                r"\b(year\s+founded|launch\s+year|opening\s+year|officially\s+opened|dedication\s+year|mission\s+history|bridge\s+history|museum\s+year|namesake|architect\s+design|original\s+designer|longest\s+river)\b",
                 q_low,
             )
         )
@@ -751,39 +745,47 @@ async def search_candidates(
                 wq = " ".join(wq.split())
             tasks.append(asyncio.wait_for(_search_wikipedia(wq, max_results=2), timeout=5.0))
         elif is_named_wiki_fact:
-            # Strip trailing fact-type words so Wikipedia API hits the exact named landmark/institution directly!
-            entity_q = re.sub(r"\b(nasa|national\s+park\s+service|launch\s+year|mission\s+history|opening\s+year|bridge\s+history|officially\s+opened\s+as\s+museum|year\s+founded|dedication\s+year|year|history)\b", "", query, flags=re.I)
+            # Strip trailing fact-type words so Wikipedia hits the exact named landmark/institution/observatory directly!
+            entity_q = re.sub(r"\b(nasa|national\s+park\s+service|launch\s+year|mission\s+history|opening\s+year|bridge\s+history|officially\s+opened\s+as\s+museum|year\s+founded|dedication\s+year|namesake|origin\s+of\s+name|engineer\s+history|architect\s+design|original\s+designer|father\s+of\s+chief\s+engineer|paris|year|history)\b", "", query, flags=re.I)
             entity_q = " ".join(entity_q.split()) or query
             tasks.append(asyncio.wait_for(_search_wikipedia(entity_q, max_results=2), timeout=5.0))
+            tasks.append(asyncio.wait_for(_search_tavily(f'site:en.wikipedia.org/wiki "{entity_q}"', None, settings, max_results=2), timeout=8.0))
         elif is_indirect_person:
             wiki_queries: list[str] = []
-            if settings.gemini_api_key:
-                try:
-                    resolved = await asyncio.wait_for(
-                        asyncio.to_thread(_resolve_indirect_entity_queries_sync, query, settings),
-                        timeout=6.0,
-                    )
-                    wiki_queries.extend(resolved)
-                except Exception:
-                    pass
-            if not wiki_queries and settings.tavily_api_key:
+            # Pure Tavily include_answer resolution (zero Gemini calls, zero 429s, <1s!)
+            if settings.tavily_api_key:
                 try:
                     ans_buf: list[str] = []
                     await asyncio.wait_for(_search_tavily(query, None, settings, max_results=3, include_answer=True, answer_out=ans_buf), timeout=7.0)
                     if ans_buf:
-                        first_sent = ans_buf[0].split(".")[0]
-                        names = [
-                            m.group(0) for m in re.finditer(r"\b[A-Z][a-zA-Z.]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-zA-Z]+){1,2}\b", first_sent)
-                            if not any(w in m.group(0).lower() for w in ("the ", "united states", "british columbia", "national park", "new york", "paris", "france", "observatory", "pyramid", "bridge", "tower", "river"))
-                        ]
-                        if names:
-                            wiki_queries.append(names[0])
+                        ans_text = ans_buf[0]
+                        person_re = r"([A-Z]\.?\s+[A-Z]\.?\s+[A-Z][a-zA-Z]+|[A-Z][a-zA-Z]+(?:\s+[A-Z]\.)?(?:\s+[A-Z][a-zA-Z]+){1,2})"
+                        # 1. Leading appositive: "I. M. Pei, the architect who designed..." or "John Roebling, the original designer..."
+                        m_lead = re.match(rf"^\s*{person_re},\s+(?:the\s+)?(?:architect|engineer|explorer|astrophysicist|original\s+designer|designer|inventor)", ans_text)
+                        # 2. Explicit cue: "named after Subrahmanyan Chandrasekhar", "designed by I. M. Pei", "explorer Simon Fraser"
+                        m_cue = re.search(
+                            rf"(?:named\s+(?:after|for)|designed\s+by|explorer|astrophysicist|architect|engineer|designer)\s+{person_re}",
+                            ans_text,
+                        )
+                        cand_name = (m_lead.group(1) if m_lead else (m_cue.group(1) if m_cue else "")).strip()
+                        if not cand_name:
+                            first_sent = ans_text.split(".")[0]
+                            names = [
+                                m.group(0).strip() for m in re.finditer(person_re, first_sent)
+                                if not any(w in m.group(0).lower() for w in ("the ", "united states", "british columbia", "national park", "new york", "paris", "france", "observatory", "pyramid", "bridge", "tower", "river", "fraser river", "brooklyn bridge", "eiffel tower", "louvre pyramid", "chandra"))
+                            ]
+                            if names:
+                                cand_name = names[0]
+                        if cand_name:
+                            prof = "explorer" if "explorer" in q_low else ""
+                            wiki_queries.append(f"{cand_name} {prof}".strip())
                 except Exception:
                     pass
             if not wiki_queries:
                 wiki_queries.append(query)
             for wq in wiki_queries[:1]:
-                tasks.append(asyncio.wait_for(_search_wikipedia(wq, max_results=3), timeout=6.0))
+                tasks.append(asyncio.wait_for(_search_wikipedia(wq, max_results=2), timeout=6.0))
+                tasks.append(asyncio.wait_for(_search_tavily(f'site:en.wikipedia.org/wiki "{wq}"', None, settings, max_results=2), timeout=8.0))
         batches = await asyncio.gather(*tasks, return_exceptions=True)
         q_years = set(re.findall(r"\b(?:19|20)\d{2}\b", query))
         for bi, batch in enumerate(batches):

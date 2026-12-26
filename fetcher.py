@@ -320,13 +320,19 @@ class PageFetcher:
                     pass
 
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self._settings.playwright_timeout_ms)
+            status = resp.status if resp is not None else 200
+            # AWS WAF JS challenges (e.g. courtlistener.com HTTP 202) reload the page after JS executes (~1-3s)
+            if status == 202 or "courtlistener.com" in url.lower():
+                try:
+                    await page.wait_for_selector("article, #opinion-content, .opinion, h1, main p", timeout=5000)
+                except Exception:
+                    await page.wait_for_timeout(1500)
             try:
                 await page.wait_for_load_state("networkidle", timeout=min(4000, self._settings.playwright_timeout_ms))
             except Exception:
                 pass
             await page.wait_for_timeout(350)
             html = await page.content()
-            status = resp.status if resp is not None else 200
             ctype = (resp.headers.get("content-type", "") if resp is not None else "text/html")
             return FetchResult(
                 url=url,
