@@ -255,7 +255,24 @@ class PageFetcher:
                     except Exception:
                         pass
 
-            resp = await client.get(url)
+            resp = None
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    resp = await client.get(url)
+                    if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    break
+                except (httpx.TimeoutException, httpx.HTTPError) as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.4 * (attempt + 1))
+                        continue
+                    raise
+            if resp is None:
+                assert last_exc is not None
+                raise last_exc
             ctype = resp.headers.get("content-type", "")
             raw = resp.content
             is_pdf = "pdf" in ctype.lower() or str(resp.url).lower().split("?", 1)[0].endswith(".pdf") or raw[:5] == b"%PDF-"
@@ -295,6 +312,16 @@ class PageFetcher:
                     await context.add_cookies(cookies)
 
             page = await context.new_page()
+            # Block heavy non-text assets (images/fonts/media/CSS) so Playwright finishes well within the 20s benchmark budget
+            try:
+                await page.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.resource_type in ("image", "media", "font", "stylesheet")
+                    else route.continue_(),
+                )
+            except Exception:
+                pass
             if (
                 account
                 and not account.cookie
@@ -321,17 +348,19 @@ class PageFetcher:
 
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self._settings.playwright_timeout_ms)
             status = resp.status if resp is not None else 200
-            # AWS WAF JS challenges (e.g. courtlistener.com HTTP 202) reload the page after JS executes (~1-3s)
+            # AWS WAF JS challenges (e.g. courtlistener.com HTTP 202) reload the page after JS executes (~1-3s);
+            # once the opinion selector appears, skip slow networkidle waits so we stay well under the 20s timeout!
             if status == 202 or "courtlistener.com" in url.lower():
                 try:
-                    await page.wait_for_selector("article, #opinion-content, .opinion, h1, main p", timeout=5000)
+                    await page.wait_for_selector("article, #opinion-content, .opinion, h1, main p", timeout=6500)
                 except Exception:
                     await page.wait_for_timeout(1500)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=min(4000, self._settings.playwright_timeout_ms))
-            except Exception:
-                pass
-            await page.wait_for_timeout(350)
+            else:
+                try:
+                    await page.wait_for_load_state("networkidle", timeout=min(4000, self._settings.playwright_timeout_ms))
+                except Exception:
+                    pass
+                await page.wait_for_timeout(300)
             html = await page.content()
             ctype = (resp.headers.get("content-type", "") if resp is not None else "text/html")
             return FetchResult(

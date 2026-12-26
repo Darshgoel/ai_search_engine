@@ -10,6 +10,7 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import time
@@ -93,7 +94,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cached is not None:
             return cached
         fetched = await fetcher.fetch(url, account=account)
-        page = slice_html_page(
+        page = await asyncio.to_thread(
+            slice_html_page,
             url=url,
             final_url=fetched.final_url,
             raw_html=fetched.html,
@@ -184,10 +186,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             })
             return resp.model_dump()
         except httpx.TimeoutException:
+            _log_event({"ep": "/inspect_err", "url": req.url, "err": "TimeoutException"})
             return _error("blocked", "Upstream fetch timed out.")
         except httpx.HTTPError as exc:
+            _log_event({"ep": "/inspect_err", "url": req.url, "err": type(exc).__name__})
             return _error("blocked", f"Upstream fetch error: {type(exc).__name__}")
         except Exception as exc:
+            _log_event({"ep": "/inspect_err", "url": req.url, "err": type(exc).__name__})
             return _error("internal", f"Inspect failed: {type(exc).__name__}")
 
     @app.post("/open")

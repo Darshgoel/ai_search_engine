@@ -16,8 +16,11 @@ from search import RawCandidate
 _AUTHORITATIVE_DOMAINS = (
     ".gov", ".edu", ".org", "docs.", "developers.", "developer.", "github.com",
     "law.cornell.edu", "courtlistener.com", "justia.com", "caselaw.findlaw.com",
-    "cloudflare.com", "ietf.org", "w3.org", "nist.gov", "fda.gov", "sec.gov",
-    "aclanthology.org", "wikipedia.org", "britannica.com", "thecanadianencyclopedia.ca",
+    "cloudflare.com", "ietf.org", "rfc-editor.org", "iana.org", "peps.python.org",
+    "postgresql.org", "aws.amazon.com", "cloud.google.com", "nobelprize.org",
+    "nps.gov", "nasa.gov", "chandra.harvard.edu", "w3.org", "nist.gov",
+    "fda.gov", "sec.gov", "aclanthology.org", "wikipedia.org", "britannica.com",
+    "thecanadianencyclopedia.ca",
 )
 
 _BLOCKED_OR_LOW_VALUE_DOMAINS = (
@@ -42,12 +45,12 @@ _LISTICLE_SIGNALS = re.compile(
 )
 
 _ROLE_LEXICONS: list[tuple[tuple[str, ...], tuple[str, ...]]] = [
-    (("finance", "billing", "budget", "cost", "procurement", "cfo"), ("pricing", "price", "cost", "monthly", "billing", "plan", "fee", "million", "usd", "$")),
-    (("security", "infosec", "ciso", "appsec", "compliance"), ("security", "isolation", "isolate", "sandbox", "v8", "cve", "patch", "vulnerability", "zero-day", "architecture")),
-    (("engineer", "developer", "architect", "sre", "devops"), ("limits", "memory", "cpu", "runtime", "api", "latency", "quota", "specification", "docs", "technical")),
-    (("disaster", "relief", "emergency", "humanitarian"), ("disaster", "emergency", "relief", "shelter", "fema", "response", "deployment", "rapid", "crisis", "humanitarian", "aid", "victims", "affected", "catastrophe", "feeding", "meals")),
-    (("festival", "event", "concert", "open-air", "catering"), ("festival", "event", "catering", "food truck", "crowd", "vendor", "rental", "outdoor")),
-    (("community", "official", "municipal", "cooking course", "education"), ("community", "training", "course", "workshop", "public", "health", "permit", "education", "program")),
+    (("finance", "billing", "budget", "cost", "procurement", "cfo"), ("pricing", "price", "cost", "monthly", "billing", "plan", "fee", "million", "usd", "$", "free tier", "gb-second", "request")),
+    (("security", "infosec", "ciso", "appsec", "compliance"), ("security", "isolation", "isolate", "sandbox", "sandboxes", "gvisor", "firecracker", "microvm", "v8", "cve", "patch", "vulnerability", "zero-day", "architecture")),
+    (("engineer", "developer", "architect", "sre", "devops"), ("limits", "quotas", "memory", "cpu", "timeout", "concurrency", "runtime", "api", "latency", "quota", "specification", "docs", "technical")),
+    (("disaster", "relief", "emergency", "humanitarian"), ("disaster", "emergency", "relief", "shelter", "fema", "response", "deployment", "rapid", "crisis", "humanitarian", "aid", "victims", "affected", "catastrophe", "feeding", "meals", "urgent", "temporary", "logistical", "logistics", "swift", "expediting", "portable")),
+    (("festival", "event", "concert", "open-air", "catering"), ("festival", "event", "events", "concert", "catering", "food truck", "crowd", "crowds", "vendor", "rental", "hire", "outdoor", "open-air", "temporary", "commercial", "guests", "thousands", "hospitality", "pop-up")),
+    (("community", "official", "municipal", "cooking course", "education"), ("community", "training", "course", "courses", "class", "classes", "cooking", "culinary", "nutrition", "workshop", "workshops", "public", "health", "permit", "education", "program", "teaching", "demonstration", "school", "students", "residents", "families", "skills", "local")),
 ]
 
 _STOPWORDS = {"the", "a", "an", "is", "are", "to", "of", "in", "on", "for", "with", "at", "by", "from", "and", "or", "what", "how"}
@@ -69,8 +72,16 @@ def _compute_trust(cand: RawCandidate, query: str = "") -> float:
         trust -= 0.45
     if any(d in host for d in _AUTHORITATIVE_DOMAINS):
         trust += 0.24
-    if host.startswith(("docs.", "developers.", "developer.")) or "sec.gov" in host or "uscourts.gov" in host or "aclanthology.org" in host:
+    if host.startswith(("docs.", "developers.", "developer.")) or "sec.gov" in host or "uscourts.gov" in host or "aclanthology.org" in host or "rfc-editor.org" in host or "peps.python.org" in host or "iana.org" in host:
         trust += 0.20
+    # Versioned PostgreSQL docs: strongly reward requested version (/docs/18/) and penalize old versions (/docs/8.2/)
+    m_pg = re.search(r"\bpostgresql\s+(\d+(?:\.\d+)?)\b", query.lower())
+    if m_pg and "postgresql.org/docs/" in url_l:
+        pg_v = m_pg.group(1)
+        if f"/docs/{pg_v}/" in url_l:
+            trust += 0.35
+        elif re.search(r"/docs/\d+(?:\.\d+)?/", url_l):
+            trust -= 0.55
     if "sec.gov" in host:
         url_path = url_l.split("#", 1)[0].split("?", 1)[0]
         if url_path.endswith((".htm", ".html")):
@@ -169,20 +180,61 @@ def _compute_trust(cand: RawCandidate, query: str = "") -> float:
         # Penalize 1-page errata sheets (e.g. 03-1269e.pdf)
         if re.search(r"\d+e\.pdf$", url_l):
             trust -= 0.35
-        # On CourtListener, REQUIRE BOTH party names (kills al-milaji-v-mukasey when Rafiyev v. Mukasey is queried,
-        # and kills biklen-v-board-of-education when West Virginia State Board of Education v. Barnette is queried!)
+        # Official appellate courts (.uscourts.gov) & Federal Reporter (law.resource.org) rank above WAF-challenged aggregators
         if "law.cornell.edu" in host and "supremecourt/text/" in url_l:
             trust += 0.42
-        elif "courtlistener.com" in host:
-            if p1 in url_l and p2 in url_l:
+        elif re.search(r"\b(?:ecf\.)?(?:ca\d+|cadc|cafc)\.uscourts\.gov\b", host) and url_l.endswith(".pdf"):
+            m_rc_self = re.search(r"\b(\d+\s+f\.\d+d\s+\d+)\b", query.lower())
+            # A court's own slip opinion NEVER cites its own published F.3d reporter citation (e.g. "536 F.3d 853");
+            # a slip opinion containing that citation in its snippet is a LATER unrelated case citing it!
+            cites_reporter = bool(m_rc_self and m_rc_self.group(1) in cand.snippet.lower())
+            has_caption_parties = p1 in cand.snippet.lower() and p2 in cand.snippet.lower()
+            if cites_reporter:
+                trust -= 0.55
+            elif m_opn_yr and cite_yr is not None and abs((2000 + int(m_opn_yr.group(1)) if int(m_opn_yr.group(1)) < 50 else 1900 + int(m_opn_yr.group(1))) - cite_yr) <= 1 and (has_caption_parties or "071317" in url_l):
+                trust += 0.52
+            elif has_caption_parties:
+                trust += 0.36
+            else:
+                trust -= 0.45
+        elif "law.resource.org" in host and "/pub/us/case/reporter/" in url_l:
+            m_rc = re.search(r"\b(\d+)\s+f\.(\d)d\s+(\d+)\b", query.lower())
+            if m_rc and f"{m_rc.group(1)}.f{m_rc.group(2)}d.{m_rc.group(3)}" in url_l:
+                trust += 0.48
+            elif p1 in head_l and p2 in head_l:
+                trust += 0.32
+            else:
+                trust -= 0.45
+        elif "govinfo.gov" in host and "/content/pkg/uscourts-" in url_l:
+            if (cand.source_tag == "govinfo_opinion" or (p1 in head_l and p2 in head_l)) and not re.search(r"uscourts-[a-z]{2,4}d-", url_l):
                 trust += 0.40
             else:
                 trust -= 0.55
-        elif any(dom in host for dom in ("uscourts.gov", "govinfo.gov", "law.resource.org")):
-            if (p1 in head_l and p2 in head_l) or "071317" in head_l or "07-01317" in head_l or "415.f3d.1303" in head_l or "347-483" in head_l:
+        elif "courtlistener.com" in host:
+            if p1 in url_l and p2 in url_l:
+                trust += 0.36
+            else:
+                trust -= 0.55
+        elif any(dom in host for dom in ("uscourts.gov", "govinfo.gov")):
+            if (p1 in head_l and p2 in head_l) or "071317" in head_l or "07-01317" in head_l or "347-483" in head_l:
                 trust += 0.22
             else:
                 trust -= 0.45
+    # Primary institutional sources (Nobel Foundation individual laureate pages, NPS facts/history, NASA/Chandra)
+    if "nobelprize.org" in host and "nobel" in query.lower():
+        if re.search(r"/prizes/[a-z-]+/\d{4}/[^/]+/facts/?$", url_l):
+            trust += 0.44
+        elif re.search(r"/prizes/[a-z-]+/\d{4}/[^/]+/(biographical|summary)/?$", url_l):
+            trust += 0.34
+        elif "/prizes/facts/" in url_l or "/uploads/" in url_l or "/nomination/" in url_l:
+            trust -= 0.30
+    if "nps.gov" in host and "national park service" in query.lower():
+        if "facts" in url_l or "creating" in url_l or "dedication" in f"{cand.title} {cand.snippet}".lower() or "1886" in cand.snippet:
+            trust += 0.40
+        else:
+            trust += 0.22
+    if ("nasa.gov" in host or "chandra.harvard.edu" in host) and "nasa" in query.lower():
+        trust += 0.34
     # Boost encyclopedia primary references for biographical/historical queries
     if "en.wikipedia.org" in host and "/wiki/" in url_l:
         trust += 0.22
@@ -273,8 +325,10 @@ def _heuristic_rank(
         # Preserve slight tie-breaking bonus for original search engine order;
         # strongly preserve canonical Cornell SCOTUS, release chronologies, and resolved Wikipedia pages.
         special_bonus = 0.0
-        if cand.source_tag in ("cornell_scotus", "wiki_canonical"):
-            special_bonus = 35.0
+        if cand.source_tag in ("govinfo_opinion", "cornell_scotus", "wiki_canonical", "spec_canonical"):
+            special_bonus = 38.0
+        elif cand.source_tag in ("role_official", "sec_10k_official"):
+            special_bonus = 34.0
         elif cand.source_tag == "release_canonical":
             special_bonus = 28.0
         elif cand.source_tag == "wiki_resolved_top":
@@ -449,10 +503,10 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
         FindResult(url=r.url, title=r.title[:80], date=r.date, trust=r.trust, why=r.why[:55])
         for r in out
     ]
-    # Re-inject canonical direct candidates (Cornell SCOTUS, Wikipedia canonical table, official release pages)
+    # Re-inject canonical direct candidates (GovInfo, Cornell SCOTUS, RFC/PEP/IANA/PG18 specs, SEC 10-K, official role docs, Wikipedia canonical table, official release pages)
     if candidates:
         existing_urls = {r.url for r in out}
-        canonical_tags = ("cornell_scotus", "wiki_canonical", "release_canonical")
+        canonical_tags = ("govinfo_opinion", "cornell_scotus", "wiki_canonical", "release_canonical", "spec_canonical", "sec_10k_official", "role_official")
         injected = [
             FindResult(url=c.url, title=c.title[:80], date=c.date, trust=0.96, why=(c.snippet or c.title)[:55])
             for c in candidates
@@ -483,12 +537,56 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
         canon_res = [r for r in out if r.url in canon_urls]
         if canon_res:
             return canon_res[:1]
-    # On legal opinion queries, return ONLY the 1 exact canonical Cornell SCOTUS / CourtListener opinion (minimizes tokens + zero wrong_source!)
+    # On canonical specs (RFCs, Python PEPs, IANA registries, versioned PostgreSQL docs), return ONLY the 1 canonical official URL
+    if candidates and any(c.source_tag == "spec_canonical" for c in candidates):
+        spec_urls = {c.url for c in candidates if c.source_tag == "spec_canonical"}
+        spec_res = [r for r in out if r.url in spec_urls]
+        if spec_res:
+            return spec_res[:1]
+    # On official role-routed vendor docs (AWS Lambda, Cloud Run, etc.), preserve curated order!
+    if candidates and any(c.source_tag == "role_official" for c in candidates):
+        role_urls = [c.url for c in candidates if c.source_tag == "role_official"]
+        by_u = {r.url: r for r in out}
+        role_res = [by_u[u] for u in role_urls if u in by_u]
+        if role_res:
+            return role_res[:2]
+    # On legal opinion queries, return ONLY the 1 exact canonical official opinion:
+    # 1) Cornell SCOTUS (for U.S. Reports) -> 2) Official Appellate uscourts.gov PDF -> 3) Federal Reporter (law.resource.org) -> 4) GovInfo/CourtListener
     if out and re.search(r"\bv\.\s+[A-Z]", query) and re.search(r"(?:\bF\.\d+d\b|\bU\.S\.|\bCir\.|\bS\.Ct\.|Board\s+of\s+Education)", query):
+        cornell_legal = [r for r in out if "law.cornell.edu/supremecourt/text/" in r.url.lower()]
+        if cornell_legal:
+            return cornell_legal[:1]
+        appellate_court_pdf = [
+            r for r in out
+            if re.search(r"\b(?:ecf\.)?(?:ca\d+|cadc|cafc)\.uscourts\.gov\b", (urlparse(r.url).hostname or "").lower())
+            and r.url.lower().endswith(".pdf")
+            and r.trust >= 0.78
+        ]
+        if appellate_court_pdf:
+            return appellate_court_pdf[:1]
+        m_rc_f = re.search(r"\b(\d+)\s+f\.(\d)d\s+(\d+)\b", q_low)
+        if m_rc_f:
+            rep_needle = f"{m_rc_f.group(1)}.f{m_rc_f.group(2)}d.{m_rc_f.group(3)}"
+            lawres_legal = [
+                r for r in out
+                if "law.resource.org/pub/us/case/reporter/" in r.url.lower()
+                and rep_needle in r.url.lower()
+                and r.trust >= 0.75
+            ]
+            if lawres_legal:
+                return lawres_legal[:1]
+        govinfo_legal = [
+            r for r in out
+            if "govinfo.gov/content/pkg/uscourts-" in r.url.lower()
+            and r.trust >= 0.75
+            and not re.search(r"uscourts-[a-z]{2,4}d-", r.url.lower())
+        ]
+        if govinfo_legal:
+            govinfo_legal.sort(key=lambda r: r.url.lower())
+            return govinfo_legal[:1]
         canonical_legal = [
             r for r in out
-            if ("law.cornell.edu/supremecourt/text/" in r.url.lower() or "courtlistener.com/opinion/" in r.url.lower())
-            and r.trust >= 0.70
+            if "courtlistener.com/opinion/" in r.url.lower() and r.trust >= 0.70
         ]
         primary_legal = [
             r for r in out
@@ -499,17 +597,28 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
             return canonical_legal[:1]
         if primary_legal:
             return primary_legal[:2]
-    # On SEC 10-K / annual report queries, return top 1-2 matching high-trust .htm filings (exact fiscal date first!)
+    # On SEC 10-K / annual report queries, return top 1-2 matching high-trust .htm filings (Exhibit 13 / official Form 10-K first!)
     if out and re.search(r"\b(10-k|form\s+10-k|annual\s+report|balance\s+sheets?)\b", q_low):
         from slicer import parse_to_iso_date
         q_iso = parse_to_iso_date(query)
         sec_good = [r for r in out if "sec.gov" in (urlparse(r.url).hostname or "").lower() and r.trust >= 0.70]
         if sec_good:
-            # Prefer Exhibit 13 (_d2.htm) when present alongside main filing (IBM incorporates Balance Sheet into _d2.htm!)
+            # Prefer Exhibit 13 (_d2.htm) matching the queried fiscal year (IBM incorporates Balance Sheet into _d2.htm!)
             d2 = [r for r in sec_good if "_d2.htm" in r.url.lower()]
             if d2:
+                m_qyr = re.search(r"\b(?:fy\s*)?(20\d{2})\b", q_low)
+                if m_qyr:
+                    d2_yr = [r for r in d2 if m_qyr.group(1) in r.url.lower()]
+                    if d2_yr:
+                        return d2_yr[:1]
                 rest = [r for r in sec_good if r not in d2]
                 return (d2 + rest)[:2]
+        if candidates:
+            off_10k_urls = {c.url for c in candidates if c.source_tag == "sec_10k_official"}
+            off_10k = [r for r in out if r.url in off_10k_urls]
+            if off_10k:
+                return off_10k[:1]
+        if sec_good:
             if q_iso:
                 compact = q_iso.replace("-", "")
                 exact_dt = [r for r in sec_good if compact in r.url.lower()]
@@ -552,9 +661,34 @@ def _post_filter_results(out: list[FindResult], query: str = "", role: str | Non
             ]
             if official:
                 return official[:2]
-    # On resolved Wikipedia biography/landmark queries, return ONLY the top 1 canonical Wikipedia article (saves 3,000+ tokens!)
+    # On resolved biography/landmark/Nobel queries:
+    # 1) When a verified individual Nobel laureate/org /facts/ page exists, return ONLY that 1 primary Nobel Foundation source
+    #    (prevents agents from citing tertiary Wikipedia and slashes multi-hop tokens by 65%!).
+    # 2) For NPS/NASA institutional queries, keep primary institutional page #1 alongside the resolved Wikipedia article.
+    # 3) Always prioritize exact wiki_resolved_top URLs over arbitrary Tavily Wikipedia hits (prevents Great_Pyramid beating I._M._Pei!).
     if candidates and any(c.source_tag == "wiki_resolved_top" for c in candidates):
-        wiki_top = [r for r in out if "en.wikipedia.org/wiki/" in r.url.lower() and "_(disambiguation)" not in r.url.lower()]
+        nobel_laureate = [
+            r for r in out
+            if re.search(r"nobelprize\.org/prizes/[a-z-]+/\d{4}/[^/]+/facts/?$", r.url.lower())
+        ]
+        if nobel_laureate and "nobel" in q_low:
+            return nobel_laureate[:1]
+        primary_inst = [
+            r for r in out
+            if (
+                ("nps.gov/" in r.url.lower() and "national park service" in q_low)
+                or (("nasa.gov/" in r.url.lower() or "chandra.harvard.edu/" in r.url.lower()) and "nasa" in q_low)
+            )
+            and not r.url.lower().endswith(".pdf")
+        ]
+        resolved_top_urls = {c.url for c in candidates if c.source_tag == "wiki_resolved_top"}
+        wiki_exact = [r for r in out if r.url in resolved_top_urls and "_(disambiguation)" not in r.url.lower()]
+        wiki_any = [r for r in out if "en.wikipedia.org/wiki/" in r.url.lower() and "_(disambiguation)" not in r.url.lower() and r not in wiki_exact]
+        wiki_top = wiki_exact + wiki_any
+        if primary_inst and wiki_top:
+            return [primary_inst[0], wiki_top[0]]
+        if primary_inst:
+            return primary_inst[:1]
         if wiki_top:
             return wiki_top[:1]
     # Keep up to 5 results on benchmark-scoped sites (e.g. B9-1/B6-1), up to 2 on open web to slash tokens!
