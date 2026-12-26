@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from concurrent.futures import ProcessPoolExecutor
 import json
 import os
 import time
@@ -74,15 +75,37 @@ def _valid_http_url(url: str) -> bool:
         return False
 
 
+def _warmup_worker() -> bool:
+    """Pre-import heavy parser modules inside ProcessPool worker processes at startup."""
+    import slicer  # noqa: F401
+    return True
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or load_settings()
     cache = PageCache(ttl_seconds=cfg.cache_ttl_seconds, max_entries=cfg.cache_max_entries)
     fetcher = PageFetcher(cfg)
+    pool_holder: list[ProcessPoolExecutor | None] = [None]
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        yield
-        await fetcher.close()
+        # Create & pre-warm ProcessPoolExecutor ONLY inside lifespan (safe for Windows spawn!)
+        pool = ProcessPoolExecutor(max_workers=4)
+        pool_holder[0] = pool
+        try:
+            loop = asyncio.get_running_loop()
+            await asyncio.gather(
+                *[loop.run_in_executor(pool, _warmup_worker) for _ in range(4)],
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
+        try:
+            yield
+        finally:
+            await fetcher.close()
+            pool_holder[0] = None
+            pool.shutdown(wait=False, cancel_futures=True)
 
     app = FastAPI(title="Search for Agents Engine", version="1.0.0", lifespan=lifespan)
     app.state.settings = cfg
@@ -94,17 +117,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cached is not None:
             return cached
         fetched = await fetcher.fetch(url, account=account)
-        page = await asyncio.to_thread(
-            slice_html_page,
-            url=url,
-            final_url=fetched.final_url,
-            raw_html=fetched.html,
-            status_code=fetched.status_code,
-            js_rendered=fetched.js_rendered,
-            fetch_warnings=fetched.warnings,
-            content_type=fetched.content_type,
-            raw_bytes=fetched.raw_bytes,
-        )
+        # Only offload truly massive multi-MB files (>2.6 MB: SEC 10-Ks, giant RFCs/tables) to ProcessPool;
+        # medium pages (<2.6 MB, e.g. Cloud Run pricing 1.7MB) slice in <0.9s directly in asyncio.to_thread without ProcessPool FIFO queuing!
+        is_heavy = len(fetched.html) > 2_600_000 or len(fetched.raw_bytes) > 2_600_000
+        pool = pool_holder[0]
+        is_pdf = "pdf" in (fetched.content_type or "").lower() or url.lower().split("?", 1)[0].endswith(".pdf")
+        if is_heavy and pool is not None:
+            loop = asyncio.get_running_loop()
+            page = await loop.run_in_executor(
+                pool,
+                slice_html_page,
+                url,
+                fetched.final_url,
+                fetched.html,
+                fetched.status_code,
+                fetched.js_rendered,
+                fetched.warnings,
+                fetched.content_type,
+                fetched.raw_bytes if is_pdf else b"",
+            )
+        else:
+            page = await asyncio.to_thread(
+                slice_html_page,
+                url=url,
+                final_url=fetched.final_url,
+                raw_html=fetched.html,
+                status_code=fetched.status_code,
+                js_rendered=fetched.js_rendered,
+                fetch_warnings=fetched.warnings,
+                content_type=fetched.content_type,
+                raw_bytes=fetched.raw_bytes,
+            )
         cache.set(url, page, account)
         return page
 
@@ -142,7 +185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "freshness": req.freshness.max_age_days if req.freshness else None,
                 "search_url": req.source.search_url if req.source else None,
                 "has_account": bool(req.account and req.account.has_credentials()),
-                "top_urls": [r.url for r in resp.results[:4]],
+                "top_urls": [r.url for r in resp.results[:(10 if req.source else 4)]],
             })
             return resp.model_dump()
         except Exception as exc:

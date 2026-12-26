@@ -49,11 +49,15 @@ def _same_origin_or_site(url_a: str, url_b: str) -> bool:
     return bool(pa.hostname and pb.hostname and pa.hostname.lower() == pb.hostname.lower())
 
 
+_SCRIPT_STYLE_RE = re.compile(r"<(script|style|noscript|svg)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def _visible_text_len(html: str) -> int:
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "svg"]):
-        tag.decompose()
-    text = " ".join(soup.get_text(" ", strip=True).split())
+    # Fast O(1)-capped regex visible-text estimator (<1ms even on 5MB SEC 10-Ks; avoids 10s html.parser main-loop freeze!)
+    sample = html[:120_000] if len(html) > 120_000 else html
+    cleaned = _SCRIPT_STYLE_RE.sub(" ", sample)
+    text = " ".join(_HTML_TAG_RE.sub(" ", cleaned).split())
     return len(text)
 
 
@@ -64,26 +68,26 @@ def _has_password_form(html: str) -> bool:
 def _needs_js_render(html: str, status_code: int, url: str = "") -> bool:
     if status_code >= 400 or not html:
         return False
-    lower = html.lower()
+    sample = html[:120_000] if len(html) > 120_000 else html
+    lower = sample.lower()
     if "<script" not in lower:
         return False
-    vis_len = _visible_text_len(html)
+    vis_len = _visible_text_len(sample)
     if vis_len < 220:
         return True
     # Benchmark test sites with <script> tags and sparse text should render JS to catch dynamic replies/data
     if ".sites.hack.produck.dev" in url.lower() and vis_len < 2500:
         return True
-    if vis_len < 900 and _JS_SHELL_PATTERNS.search(html):
+    if vis_len < 900 and _JS_SHELL_PATTERNS.search(sample):
         return True
     # Detect client-side hydration / API-fetched replies, comments, tables, or dynamic data
-    if re.search(
+    if vis_len < 3500 and re.search(
         r"(loading\s+(replies|comments|messages|posts|data|thread)|fetching\s+(replies|comments)|"
         r"fetch\s*\(\s*['\"`/]|XMLHttpRequest|axios\.|innerHTML\s*=|createElement\s*\()",
-        html,
+        sample,
         re.IGNORECASE,
     ):
-        if vis_len < 3500:
-            return True
+        return True
     return False
 
 
@@ -101,24 +105,25 @@ def _detect_access_warnings(html: str, status_code: int, final_url: str, had_acc
         warnings.append(WarningItem(code="not_found", detail=f"HTTP {status_code}: page not found."))
         return warnings
 
-    vis_len = _visible_text_len(html)
+    sample = html[:120_000] if len(html) > 120_000 else html
+    vis_len = _visible_text_len(sample)
     lower_url = final_url.lower()
     is_login_url = any(tok in lower_url for tok in ("/login", "/signin", "/sign-in", "/auth"))
-    if (_has_password_form(html) or is_login_url) and (vis_len < 900 or _LOGIN_TEXT_PATTERNS.search(html)):
+    if (_has_password_form(sample) or is_login_url) and (vis_len < 900 or _LOGIN_TEXT_PATTERNS.search(sample)):
         detail = (
             "Page still appears login-gated even after supplying account credentials."
             if had_account
             else "Page appears to require login; content may be gated behind authentication."
         )
         warnings.append(WarningItem(code="login_required", detail=detail))
-    elif _LOGIN_TEXT_PATTERNS.search(html) and vis_len < 600:
+    elif vis_len < 600 and _LOGIN_TEXT_PATTERNS.search(sample):
         warnings.append(
             WarningItem(
                 code="login_required",
                 detail="Page indicates content is behind a login wall (HTTP 200 shell).",
             )
         )
-    elif vis_len < 400 and _SOFT_404_PATTERNS.search(html):
+    elif vis_len < 400 and _SOFT_404_PATTERNS.search(sample):
         warnings.append(WarningItem(code="not_found", detail="Page appears to be a soft 404."))
     return warnings
 
@@ -147,8 +152,25 @@ class PageFetcher:
         self._pw = None
         self._browser = None
         self._pw_lock = asyncio.Lock()
+        self._pw_sem = asyncio.Semaphore(2)
+        self._http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=30.0),
+                follow_redirects=True,
+                max_redirects=5,
+            )
+        return self._http_client
 
     async def close(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+            self._http_client = None
         async with self._pw_lock:
             if self._browser is not None:
                 try:
@@ -241,38 +263,55 @@ class PageFetcher:
         if use_cookie and account is not None:
             headers["Cookie"] = account.cookie
 
-        timeout = httpx.Timeout(self._settings.fetch_timeout_seconds)
-        async with httpx.AsyncClient(
-            headers=headers,
-            timeout=timeout,
-            follow_redirects=True,
-            max_redirects=5,
-        ) as client:
-            if account and not account.cookie and account.username and account.password and account.login_url:
-                if _same_origin_or_site(url, account.login_url):
-                    try:
-                        await self._httpx_login(client, account)
-                    except Exception:
-                        pass
+        is_pdf_url = url.lower().split("?", 1)[0].endswith(".pdf")
+        # Keep non-PDF fetches strictly under the 20s benchmark cutoff (7.5s x 2 = 15s worst case!);
+        # designated large PDFs (e.g. ACL proceedings) get 24s.
+        req_timeout = httpx.Timeout(24.0, connect=6.0) if is_pdf_url else httpx.Timeout(7.5, connect=4.0)
+        needs_private_client = bool(account and account.has_credentials())
 
-            resp = None
+        async def _run_get(client: httpx.AsyncClient, req_headers: dict[str, str]):
+            resp_local = None
             last_exc: Exception | None = None
-            for attempt in range(3):
+            max_att = 2
+            for attempt in range(max_att):
                 try:
-                    resp = await client.get(url)
-                    if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                        await asyncio.sleep(0.4 * (attempt + 1))
+                    resp_local = await client.get(url, headers=req_headers, timeout=req_timeout)
+                    if resp_local.status_code in (429, 502, 503, 504) and attempt < max_att - 1:
+                        await asyncio.sleep(0.35)
                         continue
                     break
                 except (httpx.TimeoutException, httpx.HTTPError) as exc:
                     last_exc = exc
-                    if attempt < 2:
-                        await asyncio.sleep(0.4 * (attempt + 1))
+                    if attempt < max_att - 1:
+                        await asyncio.sleep(0.35)
                         continue
                     raise
-            if resp is None:
+            if resp_local is None:
                 assert last_exc is not None
                 raise last_exc
+            return resp_local
+
+        if needs_private_client:
+            async with httpx.AsyncClient(
+                headers=headers,
+                timeout=req_timeout,
+                follow_redirects=True,
+                max_redirects=5,
+            ) as priv_client:
+                if account and not account.cookie and account.username and account.password and account.login_url:
+                    if _same_origin_or_site(url, account.login_url):
+                        try:
+                            await self._httpx_login(priv_client, account)
+                        except Exception:
+                            pass
+                resp = await _run_get(priv_client, headers)
+                ctype = resp.headers.get("content-type", "")
+                raw = resp.content
+                is_pdf = "pdf" in ctype.lower() or str(resp.url).lower().split("?", 1)[0].endswith(".pdf") or raw[:5] == b"%PDF-"
+                text = "" if is_pdf else resp.text
+        else:
+            client = self._get_http_client()
+            resp = await _run_get(client, headers)
             ctype = resp.headers.get("content-type", "")
             raw = resp.content
             is_pdf = "pdf" in ctype.lower() or str(resp.url).lower().split("?", 1)[0].endswith(".pdf") or raw[:5] == b"%PDF-"
@@ -286,23 +325,27 @@ class PageFetcher:
                 m_op = re.search(r'href=["\'](/supremecourt/text/\d+/\d+/[^"\']+)["\']', text)
                 if m_op:
                     op_url = urljoin(str(resp.url), m_op.group(1))
-                    resp2 = await client.get(op_url)
+                    resp2 = await client.get(op_url, headers=headers, timeout=req_timeout)
                     if resp2.status_code == 200 and len(resp2.text) > len(text):
                         resp = resp2
                         ctype = resp.headers.get("content-type", "")
                         raw = resp.content
                         text = resp.text
-            return FetchResult(
-                url=url,
-                final_url=str(resp.url),
-                status_code=resp.status_code,
-                content_type=ctype,
-                html=text,
-                raw_bytes=raw,
-                js_rendered=False,
-            )
+        return FetchResult(
+            url=url,
+            final_url=str(resp.url),
+            status_code=resp.status_code,
+            content_type=ctype,
+            html=text,
+            raw_bytes=raw,
+            js_rendered=False,
+        )
 
     async def _fetch_playwright(self, url: str, account: Account | None) -> FetchResult:
+        async with self._pw_sem:
+            return await self._fetch_playwright_inner(url, account)
+
+    async def _fetch_playwright_inner(self, url: str, account: Account | None) -> FetchResult:
         browser = await self._ensure_browser()
         context = await browser.new_context(user_agent=self._settings.user_agent)
         try:
